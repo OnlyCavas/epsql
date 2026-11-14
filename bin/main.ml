@@ -1,7 +1,8 @@
+module Client = Epsql_client
+module Psql = Epsql_client.Client
 module App = Epsql_app
 module Dsl = Epsql_dsl
 module Ui = Epsql_ui
-module Psql = Epsql_wire.Transport
 module Config = App.Config
 module Repl = App.Repl
 module Sql = Epsql_dsl.Sql
@@ -26,21 +27,24 @@ let load_config profile =
   in
   blocks |> Config.lookup profile |> Config.resolve
 
-let run_once cfg input =
+let run_once (cfg : Client.Config.t) input =
   let cmd = Dsl.Parser.parse input |> or_fail in
 
   if Unix.isatty Unix.stdout then
     print_endline ("λ " ^ Ui.Highlight.colorize input);
 
   let connection =
-    Psql.connect ~host:cfg.Config.host ~port:cfg.port ~user:cfg.user
-      ~database:cfg.database
+    match Psql.connect cfg with
+    | Error err ->
+        Psql.error_to_string err |> print_endline;
+        exit 1
+    | Ok c -> c
   in
   Fun.protect
     ~finally:(fun () -> Psql.close connection)
     (fun () ->
-      Repl.execute_sql (SqlDialect.to_stmt cmd) connection;
-      connection |> Psql.read_response |> Ui.Render.render)
+      Psql.send (SqlDialect.to_stmt cmd) connection
+      |> Psql.read |> Ui.Render.render)
 
 let split_profile = function
   | word :: args when String.length word > 1 && word.[0] = '@' ->

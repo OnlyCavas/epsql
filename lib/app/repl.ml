@@ -1,8 +1,10 @@
 open Epsql_ui
+module Client = Epsql_client.Client
+module Config = Epsql_client.Config
 module Dsl = Epsql_dsl
 module Sql = Epsql_dsl.Sql
 module SqlDilect = Sql.MAKE (Sql.Postgres)
-module Psql = Epsql_wire.Transport
+(* module Psql = Epsql_wire.Transport *)
 
 module KeyDec = struct
   type t =
@@ -251,47 +253,37 @@ let read_statement history =
   in
   loop ()
 
-let param_of_value value = Some (value |> Dsl.Ast.show_value)
-
-let execute_sql (stmt : Sql.stmt) c =
-  match stmt.params with
-  | [] -> Psql.send_sql c stmt.sql
-  | params -> Psql.send_stmt c stmt.sql (List.map param_of_value params)
-
 type state = {
   history : History.t;
   debug : bool;
-  connection : Psql.t;
+  connection : Client.t;
   config : Config.t;
 }
 
 let execute (stmt : Sql.stmt) { connection; debug } =
   if debug then stmt.sql |> print_endline;
-  execute_sql stmt connection
+  Client.send stmt connection
 
 let switch_database state database =
   let config = { state.config with Config.database } in
-  match
-    Psql.connect ~host:config.host ~port:config.port ~user:config.user
-      ~database:config.database
-  with
-  | exception Failure msg ->
-      prerr_endline ("could not connect: " ^ msg);
+  match state.config |> Client.connect with
+  | Error err ->
+      Client.error_to_string err |> print_endline;
       state
-  | connection ->
-      Psql.close state.connection;
+  | Ok connection ->
+      Client.close state.connection;
       { state with connection; config }
 
 let rec run state =
   match read_statement state.history with
   | exception End_of_file ->
-      Psql.close state.connection;
+      Client.close state.connection;
       print_newline ()
   | input -> (
       let state = { state with history = History.add state.history input } in
       match Dsl.Special.classify input with
       | Special Quit ->
-          Psql.close state.connection;
+          Client.close state.connection;
           ()
       | Special Debug ->
           let state = { state with debug = not state.debug } in
@@ -316,8 +308,7 @@ let rec run state =
           (match Dsl.Parser.parse input with
           | Ok cmd ->
               let stmt = SqlDilect.to_stmt cmd in
-              execute stmt state;
-              state.connection |> Psql.read_response |> Render.render
+              execute stmt state |> Client.read |> Render.render
           | Error msg ->
               msg |> print_endline;
               Printf.printf "invalid query %s (try %ch)\n" input
@@ -325,12 +316,11 @@ let rec run state =
           run state)
 
 let run cfg =
-  run
-    {
-      history = History.empty;
-      debug = false;
-      config = cfg;
-      connection =
-        Psql.connect ~host:cfg.Config.host ~port:cfg.port ~user:cfg.user
-          ~database:cfg.database;
-    }
+  let connection =
+    match Client.connect cfg with
+    | Error err ->
+        Client.error_to_string err |> print_endline;
+        exit 1
+    | Ok client -> client
+  in
+  run { history = History.empty; debug = false; config = cfg; connection }

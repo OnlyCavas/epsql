@@ -1,3 +1,5 @@
+export OCAMLRUNPARAM=b
+
 .DEFAULT_GOAL := run
 
 .PHONY: release

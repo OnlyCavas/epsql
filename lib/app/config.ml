@@ -1,10 +1,4 @@
-type t = {
-  host : string;
-  port : int;
-  password : string;
-  user : string;
-  database : string;
-}
+module Config = Epsql_client.Config
 
 type block = { patterns : string list; opts : (string * string) list }
 
@@ -14,11 +8,11 @@ let show_block b =
     (list (Printf.sprintf "%S") b.patterns)
     (list (fun (k, v) -> Printf.sprintf "(%S, %S)" k v) b.opts)
 
-let show_t t =
+let show_t (t : Config.t) =
   Printf.sprintf
     "{ host = %S; port = %d; user = %S; database = %S; password = %s }" t.host
     t.port t.user t.database
-    (if t.password = "" then "<none>" else "<hidden>")
+    (if t.password = None then "<none>" else "<hidden>")
 
 let parse text =
   let finish cur blocks =
@@ -71,14 +65,14 @@ let lookup needle (blocks : block list) =
          else acc)
        []
 
-let resolve (opts : (string * string) list) =
+let resolve (opts : (string * string) list) : Config.t =
   let get key fallback =
     Option.value (List.assoc_opt key opts) ~default:fallback
   in
   {
     host = get "hostname" "localhost";
     port = int_of_string (get "port" "5432");
-    password = get "password" "";
+    password = opts |> List.assoc_opt "password";
     user = get "user" "postgres";
     database = get "database" "postgres";
   }

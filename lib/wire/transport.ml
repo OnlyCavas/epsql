@@ -2,7 +2,7 @@ module Wire = Message
 
 type t = { sock : Unix.file_descr }
 
-let really_read t number =
+let really_read number t =
   let buf = Bytes.create number in
   let rec go offset =
     if offset < number then begin
@@ -14,7 +14,7 @@ let really_read t number =
   go 0;
   buf
 
-let really_write t bytes =
+let really_write bytes t =
   let n = Bytes.length bytes in
   let rec go offset =
     if offset < n then go (offset + Unix.write t.sock bytes offset (n - offset))
@@ -22,10 +22,10 @@ let really_write t bytes =
   go 0
 
 let read_message t =
-  let header = really_read t 5 in
+  let header = really_read 5 t in
   let tp = Bytes.get header 0 in
   let len = Int32.to_int (Bytes.get_int32_be header 1) in
-  let payload = really_read t (len - 4) in
+  let payload = really_read (len - 4) t in
   (tp, payload)
 
 let rec wait_ready t =
@@ -34,24 +34,26 @@ let rec wait_ready t =
   | ErrorResponse e -> failwith ("startup: " ^ e.message)
   | _ -> wait_ready t
 
-let send t (msg : Wire.front_message) =
-  really_write t (Bytes.of_string (Wire.encode msg))
+let send (msg : Wire.front_message) t =
+  t |> really_write (Bytes.of_string (Wire.encode msg))
 
-let send_all t msgs =
-  really_write t
-    (Bytes.of_string (String.concat "" (List.map Wire.encode msgs)))
+let send_all msgs t =
+  t
+  |> really_write
+       (Bytes.of_string (String.concat "" (List.map Wire.encode msgs)))
 
-let send_sql t sql = send t (Query sql)
+let send_sql sql t = t |> send (Query sql)
 
-let send_stmt t sql params =
-  send_all t
-    [
-      Parsed { stmt = ""; query = sql; paramter_types = [] };
-      Bind { portal = ""; stmt = ""; params };
-      Describe (`Portal, "");
-      Execute { portal = ""; max_col = 0 };
-      Sync;
-    ]
+let send_stmt sql params t =
+  t
+  |> send_all
+       [
+         Parsed { stmt = ""; query = sql; paramter_types = [] };
+         Bind { portal = ""; stmt = ""; params };
+         Describe (`Portal, "");
+         Execute { portal = ""; max_col = 0 };
+         Sync;
+       ]
 
 let rec read_response t : Result.response =
   let rec go (cur : Result.t option) acc errs =
@@ -101,13 +103,7 @@ let create ~host ~port =
      raise e);
   { sock }
 
-let connect ~host ~port ~user ~database =
-  let t = create ~host ~port in
-  send t (Startup { user; database });
-  wait_ready t;
-  t
-
-let terminate t = send t Terminate
+let terminate t = send Terminate t
 
 let close t =
   (try terminate t with _ -> ());
