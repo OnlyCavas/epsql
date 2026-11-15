@@ -52,6 +52,7 @@ let split_profile = function
   | args -> ("", args)
 
 let () =
+  Client.Crypto.setup ();
   try
     let profile, args = Sys.argv |> Array.to_list |> List.tl |> split_profile in
     let cfg = load_config profile in

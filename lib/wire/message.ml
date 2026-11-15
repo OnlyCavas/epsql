@@ -7,6 +7,12 @@ type error = {
   position : int option;
 }
 
+let string_of_error { message } = Printf.sprintf "%s" message
+
+type sasl_message =
+  | Initial of { mechanism : string; payload : string }
+  | Message of string (*payload*)
+
 type front_message =
   | Startup of { user : string; database : string }
   | Query of string
@@ -18,6 +24,7 @@ type front_message =
   | Terminate
   (* authentication *)
   | Password of string
+  | SASL of sasl_message
 
 type backend_auth =
   | AuthOk
@@ -143,6 +150,12 @@ let encode : front_message -> string = function
   | Sync -> message 'S' ""
   | Terminate -> message 'X' ""
   | Password pw -> put_cstr pw |> message 'p'
+  | SASL extension -> (
+      match extension with
+      | Message payload -> message 'p' payload
+      | Initial { mechanism; payload } ->
+          message 'p'
+            (put_cstr mechanism ^ make_int32 (String.length payload) ^ payload))
 
 let decode_auth payload = function
   | 0 -> AuthOk

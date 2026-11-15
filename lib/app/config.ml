@@ -75,4 +75,6 @@ let resolve (opts : (string * string) list) : Config.t =
     password = opts |> List.assoc_opt "password";
     user = get "user" "postgres";
     database = get "database" "postgres";
+    channel_binding =
+      get "channelbinding" "" |> Config.string_of_channel_binding;
   }

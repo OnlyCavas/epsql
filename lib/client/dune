@@ -1,3 +1,9 @@
 (library
  (name epsql_client)
- (libraries epsql_wire epsql_dsl))
+ (libraries
+   epsql_wire
+   epsql_dsl
+   mirage-crypto-rng
+   mirage-crypto-rng.unix
+   base64
+ ))
