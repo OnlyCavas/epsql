@@ -36,19 +36,28 @@ let read_auth tr =
   | ErrorResponse err -> Error (Auth_failed (Wire.string_of_error err))
   | _ -> Error (Auth_failed "unexpected message during SASL")
 
-let sasl_exchange (cfg : Config.t) tr mechanisms =
+let channel_binding_to_policy : Config.channel_binding -> Scram.policy =
+  function
+  | Prefer -> Prefer
+  | Require -> Require
+  | Disable -> Never
+
+let sasl_exchange (cfg : Config.t) (tr : Transport.t) mechanisms =
   let* password = get_password cfg.password in
-  let* mechanism =
-    Scram.pick_mechanism mechanisms
-    |> Option.to_result
-         ~none:(Auth_failed "unsupported authentication algorithm")
+  let* binding =
+    Scram.select
+      ~policy:(cfg.channel_binding |> channel_binding_to_policy)
+      ?hash:tr.channel_binding mechanisms
+    |> Result.map_error (fun _ ->
+        Auth_failed "unsupported authentication algorithm")
   in
-  let state, payload = Scram.start ~user:cfg.user ~password () in
-  Transport.send (Wire.SASL (Initial { mechanism; payload })) tr;
+  let state, payload = Scram.start ~binding ~user:cfg.user ~password () in
+  let mechanism = Scram.mechanism binding in
+  tr |> Transport.send (Wire.SASL (Initial { mechanism; payload }));
   let* server_first, expected_server_sig =
     match read_auth tr with
     | Ok (AuthSASLContinue payload) ->
-        Scram.handle_server_first state cfg.user payload
+        Scram.handle_server_first ~binding state cfg.user payload
         |> Result.map_error (fun e -> Auth_failed (Scram.error_to_string e))
     | Ok _ -> Error (Auth_failed "expected SASLContinue")
     | Error e -> Error e
@@ -87,16 +96,20 @@ let rec authenticate (cfg : Config.t) tr =
       Error (Unsupported_auth (Wire.string_of_backend_auth auth))
   | _ -> authenticate cfg tr
 
+let channel_binding_for_tls = function
+  | Config.Prefer | Config.Require -> true
+  | _ -> false
+
 let connect ~sw ~(env : Transport.env)
     ({ user; database; host; port } as cfg : Config.t) =
-  let* tr =
-    (* NOTE rotate tls flag, depending the channel binding *)
-    Transport.create ~sw ~env { host; port; tls = false }
-    |> Result.map_error (function
-      | Transport.Connection_failed msg -> Connection_failed msg
-      | Transport.Malformed_hostname -> Connection_failed "malformed hostname"
-      | Transport.Tls_error msg -> Connection_failed msg)
+  let rec try_connect tls =
+    match Transport.create ~sw ~env { host; port; tls } with
+    | Error (Connection_failed msg) -> Error (Connection_failed msg)
+    | Error Malformed_hostname -> Error (Connection_failed "malformed hostname")
+    | Error (Tls_error _) -> try_connect false
+    | Ok c -> Ok c
   in
+  let* tr = try_connect (cfg.channel_binding |> channel_binding_for_tls) in
   match
     Transport.send (Wire.Startup { user; database }) tr;
     authenticate cfg tr

@@ -15,6 +15,7 @@ let error_to_string = function
 type t = {
   flow : Eio.Flow.two_way_ty Eio.Resource.t;
   reader : Eio.Buf_read.t;
+  channel_binding : string option;
   close_fd : unit -> unit;
 }
 
@@ -121,8 +122,13 @@ let dial ~sw ~env host port =
 
 type connect_opts = { host : string; port : int; tls : bool }
 
-let make ~close_fd flow =
-  { flow; reader = Eio.Buf_read.of_flow flow ~max_size:max_int; close_fd }
+let make ~close_fd ?channel_binding flow =
+  {
+    flow;
+    reader = Eio.Buf_read.of_flow flow ~max_size:max_int;
+    close_fd;
+    channel_binding;
+  }
 
 let parse_host host =
   match Ipaddr.of_string host with
@@ -175,15 +181,30 @@ let create ~sw ~env (opts : connect_opts) =
     Eio.Flow.read_exact tcp b;
     match Cstruct.to_string b with
     | "S" ->
-        let tls_flow =
+        let* tls_flow =
           match opts.host |> parse_host with
-          | Ok (`Host host) -> Tls_eio.client_of_flow (tls_config ()) ~host tcp
-          | Ok (`Ip ip) -> Tls_eio.client_of_flow (tls_config ~ip ()) tcp
-          | Error e -> failwith (e |> error_to_string)
+          | Ok (`Host host) ->
+              Ok (Tls_eio.client_of_flow (tls_config ()) ~host tcp)
+          | Ok (`Ip ip) -> Ok (Tls_eio.client_of_flow (tls_config ~ip ()) tcp)
+          | Error e -> Error e
         in
-        Ok (make ~close_fd (tls_flow :> Eio.Flow.two_way_ty Eio.Resource.t))
-    | "N" -> failwith "server does not support TLS"
-    | other -> failwith ("unexpected SSLRequest reply: " ^ String.escaped other)
+        let* epoch =
+          Tls_eio.epoch tls_flow
+          |> Stdlib.Result.map_error (fun _ ->
+              Tls_error "failed to establish tls channel binding")
+        in
+        let* channel_binding =
+          Tls.Engine.channel_binding epoch `Tls_server_endpoint
+          |> Stdlib.Result.map_error (fun _ -> Tls_error "")
+        in
+        Ok
+          (make ~close_fd ~channel_binding
+             (tls_flow :> Eio.Flow.two_way_ty Eio.Resource.t))
+    | "N" -> Error (Tls_error "server does not support TLS")
+    | other ->
+        Error
+          (Connection_failed
+             ("unexpected SSLRequest reply: " ^ String.escaped other))
   end
 
 let close t =

@@ -10,6 +10,7 @@ val error_to_string : error -> string
 type t = {
   flow : Eio.Flow.two_way_ty Eio.Resource.t;
   reader : Eio.Buf_read.t;
+  channel_binding : string option;
   close_fd : unit -> unit;
 }
 
@@ -34,7 +35,11 @@ val read_response : t -> Result.response
 
 type connect_opts = { host : string; port : int; tls : bool }
 
-val make : close_fd:(unit -> unit) -> Eio.Flow.two_way_ty Eio.Resource.t -> t
+val make :
+  close_fd:(unit -> unit) ->
+  ?channel_binding:string ->
+  Eio.Flow.two_way_ty Eio.Resource.t ->
+  t
 
 val create :
   sw:Eio__.Std.Switch.t -> env:env -> connect_opts -> (t, error) result
