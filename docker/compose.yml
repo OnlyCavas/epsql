@@ -1,0 +1,13 @@
+services:
+  postgres:
+    image: postgres:18.7-alpine3.24
+    ports: ["127.0.0.1:5432:5432"]
+    environment:
+      POSTGRES_PASSWORD: verysecurepassword
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      HBA: ${HBA:-tls}
+    volumes:
+      - ./certs:/certs:ro,z
+      - ./entrypoint.sh:/entrypoint.sh:ro,z
+      - ./hba:/hba:ro,z
+    entrypoint: ["sh", "/entrypoint.sh"]

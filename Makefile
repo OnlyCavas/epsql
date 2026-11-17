@@ -1,7 +1,29 @@
 export OCAMLRUNPARAM=b
-export CA_CERT=./cert.pem
+
+# environemnt variable, hardcoded within epsql
+export CA_CERT=./docker/certs/server.crt
+# tls or plain
+export HBA=plain
 
 .DEFAULT_GOAL := run
+
+docker/certs/server.crt:
+	mkdir -p docker/certs
+	openssl req -new -x509 -days 365 -nodes -newkey rsa:2048 \
+	  -keyout docker/certs/server.key -out docker/certs/server.crt \
+	  -subj "/CN=localhost" \
+	  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+
+.PHONY: certs
+certs: docker/certs/server.crt
+
+.PHONY: dc-up
+dc-up: certs
+	podman compose -f docker/compose.yml up -d
+
+.PHONY: dc-down
+dc-down:
+	podman compose -f docker/compose.yml down
 
 .PHONY: release
 release:

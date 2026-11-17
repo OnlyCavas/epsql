@@ -10,7 +10,7 @@ let error_to_string = function
   | Malformed_payload msg -> "payload malformed: " ^ msg
   | Scram_error msg -> "failed scram operation: " ^ msg
 
-let supported_mechanisms = [ "SCRAM-SHA-256" ]
+let supported_mechanisms = [ "SCRAM-SHA-256-PLUS"; "SCRAM-SHA-256" ]
 
 let pick_mechanism (opts : string list) : string option =
   List.find_opt (fun str -> supported_mechanisms |> List.mem str) opts
