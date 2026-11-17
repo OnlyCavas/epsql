@@ -1,32 +1,38 @@
 module Wire = Message
 
-type t = { sock : Unix.file_descr }
+let ( let* ) = Stdlib.Result.bind
 
-let really_read number t =
-  let buf = Bytes.create number in
-  let rec go offset =
-    if offset < number then begin
-      let r = Unix.read t.sock buf offset (number - offset) in
-      if r = 0 then failwith "connection closed by server";
-      go (offset + r)
-    end
-  in
-  go 0;
-  buf
+type error =
+  | Connection_failed of string
+  | Malformed_hostname
+  | Tls_error of string
 
-let really_write bytes t =
-  let n = Bytes.length bytes in
-  let rec go offset =
-    if offset < n then go (offset + Unix.write t.sock bytes offset (n - offset))
-  in
-  go 0
+let error_to_string = function
+  | Connection_failed msg -> "connection failed: " ^ msg
+  | Malformed_hostname -> "malformed host name"
+  | Tls_error msg -> "tls: " ^ msg
+
+type t = {
+  flow : Eio.Flow.two_way_ty Eio.Resource.t;
+  reader : Eio.Buf_read.t;
+  close_fd : unit -> unit;
+}
+
+type env = {
+  net : [ `Generic | `Unix ] Eio.Net.ty Eio.Resource.t;
+  clock : float Eio.Time.clock_ty Eio.Resource.t;
+}
+
+let env_of_eio e = { net = Eio.Stdenv.net e; clock = Eio.Stdenv.clock e }
 
 let read_message t =
-  let header = really_read 5 t in
-  let tp = Bytes.get header 0 in
-  let len = Int32.to_int (Bytes.get_int32_be header 1) in
-  let payload = really_read (len - 4) t in
-  (tp, payload)
+  try
+    let open Eio.Buf_read in
+    let tp = any_char t.reader in
+    let len = t.reader |> BE.uint32 |> Int32.to_int in
+    let payload = take (len - 4) t.reader in
+    (tp, Bytes.of_string payload)
+  with End_of_file -> failwith "connection closed by server"
 
 let rec wait_ready t =
   match Wire.decode (read_message t) with
@@ -34,13 +40,11 @@ let rec wait_ready t =
   | ErrorResponse e -> failwith ("startup: " ^ e.message)
   | _ -> wait_ready t
 
-let send (msg : Wire.front_message) t =
-  t |> really_write (Bytes.of_string (Wire.encode msg))
+let send_string t str = Eio.Flow.copy_string str t.flow
+let send (msg : Wire.front_message) t = Wire.encode msg |> send_string t
 
 let send_all msgs t =
-  t
-  |> really_write
-       (Bytes.of_string (String.concat "" (List.map Wire.encode msgs)))
+  msgs |> List.map Wire.encode |> String.concat "" |> send_string t
 
 let send_sql sql t = t |> send (Query sql)
 
@@ -85,26 +89,104 @@ let rec read_response t : Result.response =
   in
   go None [] []
 
-let create ~host ~port =
-  let addr_info =
-    match
-      Unix.getaddrinfo host (string_of_int port)
-        [ Unix.AI_SOCKTYPE Unix.SOCK_STREAM ]
-    with
-    | addr_info :: _ -> addr_info
-    | [] -> failwith ("cannot resolve " ^ host)
-  in
-  let sock =
-    Unix.socket addr_info.ai_family addr_info.ai_socktype addr_info.ai_protocol
-  in
-  (try Unix.connect sock addr_info.ai_addr
-   with e ->
-     Unix.close sock;
-     raise e);
-  { sock }
+let dial ~sw ~env host port =
+  match
+    Eio.Net.getaddrinfo_stream env.net host ~service:(string_of_int port)
+  with
+  | exception (Eio.Io _ as ex) ->
+      Error
+        (Connection_failed
+           ("cannot resolve " ^ host ^ ": " ^ Printexc.to_string ex))
+  | [] -> Error (Connection_failed ("cannot resolve " ^ host))
+  | addrs ->
+      let rec go last_err = function
+        | [] ->
+            Error
+              (Connection_failed
+                 (Printf.sprintf "cannot connect to %s:%d (%s)" host port
+                    last_err))
+        | addr :: rest -> (
+            let attempt () =
+              match Eio.Net.connect ~sw env.net addr with
+              | tcp -> Ok tcp
+              | exception (Eio.Io _ as ex) ->
+                  Error (`Io (Printexc.to_string ex))
+            in
+            match Eio.Time.with_timeout env.clock 5.0 attempt with
+            | Ok tcp -> Ok tcp
+            | Error `Timeout -> go "timed out" rest
+            | Error (`Io msg) -> go msg rest)
+      in
+      go "no addresses" addrs
 
-let terminate t = send Terminate t
+type connect_opts = { host : string; port : int; tls : bool }
+
+let make ~close_fd flow =
+  { flow; reader = Eio.Buf_read.of_flow flow ~max_size:max_int; close_fd }
+
+let parse_host host =
+  match Ipaddr.of_string host with
+  | Ok ip -> Ok (`Ip ip)
+  | Error _ -> (
+      match
+        Stdlib.Result.bind (Domain_name.of_string host) Domain_name.host
+      with
+      | Ok host -> Ok (`Host host)
+      | Error _ -> Error Malformed_hostname)
+
+let authenticator_from_pem path =
+  let pem_cert = In_channel.with_open_bin path In_channel.input_all in
+  match pem_cert |> X509.Certificate.decode_pem with
+  | Error (`Msg m) -> failwith "invalid pem certification file"
+  | Ok cert ->
+      X509.Authenticator.chain_of_trust
+        ~time:(fun () -> Some (Ptime_clock.now ()))
+        [ cert ]
+
+let tls_config ?ip () =
+  let base =
+    match Sys.getenv_opt "CA_CERT" with
+    | Some cert_path -> authenticator_from_pem cert_path
+    | None -> (
+        match Ca_certs.authenticator () with
+        | Ok auth -> auth
+        | Error (`Msg msg) -> failwith msg)
+  in
+  let with_ip (ip : Ipaddr.t) (auth : X509.Authenticator.t) :
+      X509.Authenticator.t =
+   fun ?ip:_ ~host:_ certs -> auth ~ip ~host:None certs
+  in
+  let authenticator =
+    match ip with Some ip -> with_ip ip base | None -> base
+  in
+  match Tls.Config.client ~authenticator () with
+  | Ok a -> a
+  | Error (`Msg m) -> failwith m
+
+let create ~sw ~env (opts : connect_opts) =
+  let ssl_init_request = "\000\000\000\008\004\210\022\047" in
+  let* tcp = dial ~sw ~env opts.host opts.port in
+  let close_fd () = Eio.Resource.close tcp in
+  if not opts.tls then
+    Ok (make ~close_fd (tcp :> Eio.Flow.two_way_ty Eio.Resource.t))
+  else begin
+    Eio.Flow.copy_string ssl_init_request tcp;
+    let b = Cstruct.create 1 in
+    Eio.Flow.read_exact tcp b;
+    match Cstruct.to_string b with
+    | "S" ->
+        let tls_flow =
+          match opts.host |> parse_host with
+          | Ok (`Host host) -> Tls_eio.client_of_flow (tls_config ()) ~host tcp
+          | Ok (`Ip ip) -> Tls_eio.client_of_flow (tls_config ~ip ()) tcp
+          | Error e -> failwith (e |> error_to_string)
+        in
+        Ok (make ~close_fd (tls_flow :> Eio.Flow.two_way_ty Eio.Resource.t))
+    | "N" -> failwith "server does not support TLS"
+    | other -> failwith ("unexpected SSLRequest reply: " ^ String.escaped other)
+  end
 
 let close t =
-  (try terminate t with _ -> ());
-  Unix.close t.sock
+  (try send Terminate t with Eio.Io _ | End_of_file -> ());
+  (try Eio.Flow.shutdown t.flow `Send with Eio.Io _ -> ());
+  try t.close_fd () with Eio.Io _ -> ()

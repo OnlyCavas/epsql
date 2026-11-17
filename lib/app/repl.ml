@@ -4,7 +4,7 @@ module Config = Epsql_client.Config
 module Dsl = Epsql_dsl
 module Sql = Epsql_dsl.Sql
 module SqlDilect = Sql.MAKE (Sql.Postgres)
-(* module Psql = Epsql_wire.Transport *)
+module Transport = Epsql_wire.Transport
 
 module KeyDec = struct
   type t =
@@ -253,46 +253,44 @@ let read_statement history =
   in
   loop ()
 
-type state = {
+type session = {
   history : History.t;
   debug : bool;
-  connection : Client.t;
   config : Config.t;
+  prev : Config.t option;
 }
 
-let execute (stmt : Sql.stmt) { connection; debug } =
+type state = { session : session; connection : Client.t }
+type status = Exit | Switch of session
+
+let execute (stmt : Sql.stmt) { connection; session = { debug } } =
   if debug then stmt.sql |> print_endline;
   Client.send stmt connection
 
-let switch_database state database =
-  let config = { state.config with Config.database } in
-  match state.config |> Client.connect with
-  | Error err ->
-      Client.error_to_string err |> print_endline;
-      state
-  | Ok connection ->
-      Client.close state.connection;
-      { state with connection; config }
-
-let rec run state =
-  match read_statement state.history with
+let rec run ({ session; connection } as state) =
+  match read_statement session.history with
   | exception End_of_file ->
-      Client.close state.connection;
-      print_newline ()
+      Client.close connection;
+      print_newline ();
+      Exit
   | input -> (
-      let state = { state with history = History.add state.history input } in
+      let session =
+        { session with history = History.add session.history input }
+      in
+      let state = { state with session } in
       match Dsl.Special.classify input with
       | Special Quit ->
-          Client.close state.connection;
-          ()
+          Client.close connection;
+          Exit
       | Special Debug ->
-          let state = { state with debug = not state.debug } in
-          Printf.printf "debug %s\n" (if state.debug then "on" else "off");
-          run state
+          let session = { session with debug = not session.debug } in
+          Printf.printf "debug %s\n" (if session.debug then "on" else "off");
+          run { state with session }
       | Special (Use "") ->
           print_endline "usage: @use dbname";
           run state
-      | Special (Use database) -> run (switch_database state database)
+      | Special (Use database) ->
+          Switch { session with config = { session.config with database } }
       | Special Clear ->
           clear_console ();
           run state
@@ -304,7 +302,7 @@ let rec run state =
             name Dsl.Special.prefix;
           run state
       | Query q ->
-          if state.debug then Dsl.Parser.print_tokens q;
+          if session.debug then Dsl.Parser.print_tokens q;
           (match Dsl.Parser.parse input with
           | Ok cmd ->
               let stmt = SqlDilect.to_stmt cmd in
@@ -315,12 +313,21 @@ let rec run state =
                 Dsl.Special.prefix);
           run state)
 
-let run cfg =
-  let connection =
-    match Client.connect cfg with
-    | Error err ->
-        Client.error_to_string err |> print_endline;
-        exit 1
-    | Ok client -> client
+let rec session_loop ~connect session =
+  let result =
+    connect session.config (fun connection -> run { connection; session })
   in
-  run { history = History.empty; debug = false; config = cfg; connection }
+  match result with
+  | Ok Exit -> Ok ()
+  | Ok (Switch session) -> session_loop ~connect session
+  | Error err -> (
+      let err = Client.error_to_string err in
+      match session.prev with
+      (*FIX it exits whenever it's the first switch*)
+      | None -> Error err
+      | Some prev ->
+          session_loop ~connect { session with config = prev; prev = None })
+
+let run ~connect cfg =
+  session_loop ~connect
+    { history = History.empty; debug = false; config = cfg; prev = None }

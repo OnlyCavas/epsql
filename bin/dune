@@ -1,4 +1,4 @@
 (executable
  (public_name epsql)
  (name main)
- (libraries epsql unix))
+ (libraries epsql unix eio_main))

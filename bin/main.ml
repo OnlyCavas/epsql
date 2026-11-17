@@ -5,6 +5,7 @@ module Dsl = Epsql_dsl
 module Ui = Epsql_ui
 module Config = App.Config
 module Repl = App.Repl
+module Transport = Epsql_wire.Transport
 module Sql = Epsql_dsl.Sql
 module SqlDialect = Sql.MAKE (Sql.Postgres)
 
@@ -27,24 +28,15 @@ let load_config profile =
   in
   blocks |> Config.lookup profile |> Config.resolve
 
-let run_once (cfg : Client.Config.t) input =
+let run_once ~connect (cfg : Repl.Config.t) input =
   let cmd = Dsl.Parser.parse input |> or_fail in
-
   if Unix.isatty Unix.stdout then
     print_endline ("λ " ^ Ui.Highlight.colorize input);
-
-  let connection =
-    match Psql.connect cfg with
-    | Error err ->
-        Psql.error_to_string err |> print_endline;
-        exit 1
-    | Ok c -> c
-  in
-  Fun.protect
-    ~finally:(fun () -> Psql.close connection)
-    (fun () ->
+  connect cfg (fun connection ->
       Psql.send (SqlDialect.to_stmt cmd) connection
       |> Psql.read |> Ui.Render.render)
+  |> Result.map_error Psql.error_to_string
+  |> or_fail
 
 let split_profile = function
   | word :: args when String.length word > 1 && word.[0] = '@' ->
@@ -52,13 +44,20 @@ let split_profile = function
   | args -> ("", args)
 
 let () =
+  Eio_main.run @@ fun env ->
   Client.Crypto.setup ();
+  let env = Transport.env_of_eio env in
   try
     let profile, args = Sys.argv |> Array.to_list |> List.tl |> split_profile in
     let cfg = load_config profile in
+    let connect cfg f = Psql.with_connect ~env cfg f in
     match args with
-    | [] -> Repl.run cfg
-    | words -> run_once cfg (words |> String.concat " ")
-  with Failure msg ->
-    prerr_endline ("epsql: " ^ msg);
-    exit 1
+    | [] -> Repl.run ~connect cfg |> or_fail
+    | words -> run_once ~connect cfg (words |> String.concat " ")
+  with
+  | Failure msg ->
+      prerr_endline ("epsql: " ^ msg);
+      exit 1
+  | Eio.Io _ as e ->
+      prerr_endline ("epsql: " ^ Printexc.to_string e);
+      exit 1

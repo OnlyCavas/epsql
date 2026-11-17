@@ -70,7 +70,7 @@ let resolve (opts : (string * string) list) : Config.t =
     Option.value (List.assoc_opt key opts) ~default:fallback
   in
   {
-    host = get "hostname" "localhost";
+    host = get "hostname" "127.0.0.1";
     port = int_of_string (get "port" "5432");
     password = opts |> List.assoc_opt "password";
     user = get "user" "postgres";

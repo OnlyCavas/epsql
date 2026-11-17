@@ -4,6 +4,8 @@ module Wire = Epsql_wire.Message
 
 let ( let* ) = Result.bind
 
+type t = { tr : Transport.t }
+
 type error =
   | Auth_failed of string
   | Password_required
@@ -16,8 +18,6 @@ let error_to_string = function
   | Auth_failed msg -> "authentication failed: " ^ msg
   | Unsupported_auth m -> "unsupported authentication method: " ^ m
   | Connection_failed msg -> "connection failed: " ^ msg
-
-type t = { tr : Transport.t }
 
 let param_of_value value = Some (value |> Dsl.Ast.show_value)
 
@@ -87,22 +87,35 @@ let rec authenticate (cfg : Config.t) tr =
       Error (Unsupported_auth (Wire.string_of_backend_auth auth))
   | _ -> authenticate cfg tr
 
-let connect ({ host; port; user; database } as cfg : Config.t) :
-    (t, error) result =
-  match Transport.create ~host ~port with
-  | exception Unix.Unix_error (e, _, _) ->
-      Error (Connection_failed (Unix.error_message e))
-  | exception Failure msg -> Error (Connection_failed msg)
-  | tr -> (
-      let fail err =
-        Transport.close tr;
-        Error err
-      in
-      Transport.send (Wire.Startup { user; database }) tr;
-      match authenticate cfg tr with
-      | Error err -> fail err
-      | Ok () ->
-          Transport.wait_ready tr;
-          Ok { tr })
+let connect ~sw ~(env : Transport.env)
+    ({ user; database; host; port } as cfg : Config.t) =
+  let* tr =
+    (* NOTE rotate tls flag, depending the channel binding *)
+    Transport.create ~sw ~env { host; port; tls = false }
+    |> Result.map_error (function
+      | Transport.Connection_failed msg -> Connection_failed msg
+      | Transport.Malformed_hostname -> Connection_failed "malformed hostname"
+      | Transport.Tls_error msg -> Connection_failed msg)
+  in
+  match
+    Transport.send (Wire.Startup { user; database }) tr;
+    authenticate cfg tr
+  with
+  | Ok () ->
+      Transport.wait_ready tr;
+      Ok { tr }
+  | Error e ->
+      Transport.close tr;
+      Error e
+  | exception Failure msg ->
+      Transport.close tr;
+      Error (Connection_failed msg)
 
 let close t = Transport.close t.tr
+
+let with_connect ~(env : Transport.env) cfg (f : t -> 'a) : ('a, error) result =
+  Eio.Switch.run @@ fun sw ->
+  match connect ~sw ~env cfg with
+  | Error e -> Error e
+  | Ok conn ->
+      Fun.protect ~finally:(fun () -> close conn) (fun () -> Ok (f conn))

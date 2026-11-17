@@ -1,4 +1,5 @@
 export OCAMLRUNPARAM=b
+export CA_CERT=./cert.pem
 
 .DEFAULT_GOAL := run
 
