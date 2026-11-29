@@ -13,4 +13,6 @@ exec docker-entrypoint.sh postgres \
   -c ssl=$SSL \
   -c ssl_cert_file=/tmp/server.crt \
   -c ssl_key_file=/tmp/server.key \
-  -c hba_file=/hba/${HBA}.conf
+  -c hba_file=/hba/${HBA}.conf \
+  -c oauth_validator_libraries=test_validator \
+  -c log_connections=authentication

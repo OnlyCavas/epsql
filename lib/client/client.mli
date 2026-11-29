@@ -6,6 +6,7 @@ type t = { tr : Transport.t }
 type error =
   | Auth_failed of string
   | Password_required
+  | Retry_requested
   | Unsupported_auth of string
   | Connection_failed of string
 

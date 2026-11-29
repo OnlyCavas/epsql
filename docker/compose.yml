@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:18.7-alpine3.24
+    build: .
     ports: ["127.0.0.1:5432:5432"]
     environment:
       POSTGRES_PASSWORD: verysecurepassword

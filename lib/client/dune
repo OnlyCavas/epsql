@@ -6,8 +6,11 @@
    mirage-crypto-rng
    mirage-crypto-rng.unix
    base64
+   yojson
  )
  (private_modules
    md5_auth
    scram
+   sasl
+   oauth
  ))

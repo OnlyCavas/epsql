@@ -9,6 +9,7 @@ type t = { tr : Transport.t }
 type error =
   | Auth_failed of string
   | Password_required
+  | Retry_requested
   | Unsupported_auth of string
   | Connection_failed of string
 
@@ -18,6 +19,7 @@ let error_to_string = function
   | Auth_failed msg -> "authentication failed: " ^ msg
   | Unsupported_auth m -> "unsupported authentication method: " ^ m
   | Connection_failed msg -> "connection failed: " ^ msg
+  | _ -> "connection ended abruptly"
 
 let param_of_value value = Some (value |> Dsl.Ast.show_value)
 
@@ -29,49 +31,6 @@ let send (stmt : Dsl.Sql.stmt) t =
 
 let read t = t.tr |> Transport.read_response
 let get_password opt = opt |> Option.to_result ~none:Password_required
-
-let read_auth tr =
-  match tr |> Transport.read_message |> Wire.decode with
-  | Authentication auth -> Ok auth
-  | ErrorResponse err -> Error (Auth_failed (Wire.string_of_error err))
-  | _ -> Error (Auth_failed "unexpected message during SASL")
-
-let channel_binding_to_policy : Config.channel_binding -> Scram.policy =
-  function
-  | Prefer -> Prefer
-  | Require -> Require
-  | Disable -> Never
-
-let sasl_exchange (cfg : Config.t) (tr : Transport.t) mechanisms =
-  let* password = get_password cfg.password in
-  let* binding =
-    Scram.select
-      ~policy:(cfg.channel_binding |> channel_binding_to_policy)
-      ?hash:tr.channel_binding mechanisms
-    |> Result.map_error (fun _ ->
-        Auth_failed "unsupported authentication algorithm")
-  in
-  let state, payload = Scram.start ~binding ~user:cfg.user ~password () in
-  let mechanism = Scram.mechanism binding in
-  tr |> Transport.send (Wire.SASL (Initial { mechanism; payload }));
-  let* server_first, expected_server_sig =
-    match read_auth tr with
-    | Ok (AuthSASLContinue payload) ->
-        Scram.handle_server_first ~binding state cfg.user payload
-        |> Result.map_error (fun e -> Auth_failed (Scram.error_to_string e))
-    | Ok _ -> Error (Auth_failed "expected SASLContinue")
-    | Error e -> Error e
-  in
-  Transport.send (Wire.SASL (Message server_first)) tr;
-  let* server_final =
-    match read_auth tr with
-    | Ok (AuthSASLFinal payload) ->
-        Scram.handle_server_final payload expected_server_sig
-        |> Result.map_error (fun e -> Auth_failed (Scram.error_to_string e))
-    | Ok _ -> Error (Auth_failed "expected SASLContinue")
-    | Error e -> Error e
-  in
-  Ok ()
 
 let rec authenticate (cfg : Config.t) tr =
   match tr |> Transport.read_message |> Wire.decode with
@@ -89,9 +48,18 @@ let rec authenticate (cfg : Config.t) tr =
           in
           Transport.send (Wire.Password payload) tr;
           authenticate cfg tr)
-  | Authentication (AuthSASL mechanisms) ->
-      let* () = sasl_exchange cfg tr mechanisms in
-      authenticate cfg tr
+  | Authentication (AuthSASL mechanisms) -> (
+      match
+        Sasl.exchange cfg tr mechanisms
+        |> Result.map_error @@ fun (x : Sasl.error) ->
+           match x with
+           | Password_required -> Password_required
+           | Auth_failed msg -> Retry_requested
+           | Retry_requested -> Retry_requested
+      with
+      | Ok `Authenticated -> Ok ()
+      | Ok `Awaiting -> authenticate cfg tr
+      | Error _ as e -> e)
   | Authentication auth ->
       Error (Unsupported_auth (Wire.string_of_backend_auth auth))
   | _ -> authenticate cfg tr
@@ -99,6 +67,8 @@ let rec authenticate (cfg : Config.t) tr =
 let channel_binding_for_tls = function
   | Config.Prefer | Config.Require -> true
   | _ -> false
+
+let max_attempts = 5
 
 let connect ~sw ~(env : Transport.env)
     ({ user; database; host; port } as cfg : Config.t) =
@@ -109,20 +79,29 @@ let connect ~sw ~(env : Transport.env)
     | Error (Tls_error _) -> try_connect false
     | Ok c -> Ok c
   in
-  let* tr = try_connect (cfg.channel_binding |> channel_binding_for_tls) in
-  match
-    Transport.send (Wire.Startup { user; database }) tr;
-    authenticate cfg tr
-  with
-  | Ok () ->
-      Transport.wait_ready tr;
-      Ok { tr }
-  | Error e ->
-      Transport.close tr;
-      Error e
-  | exception Failure msg ->
-      Transport.close tr;
-      Error (Connection_failed msg)
+  let rec attempt tries =
+    let* tr = try_connect (cfg.channel_binding |> channel_binding_for_tls) in
+    match
+      Transport.send (Wire.Startup { user; database }) tr;
+      authenticate cfg tr
+    with
+    | Ok () ->
+        Transport.wait_ready tr;
+        Ok { tr }
+    | Error Retry_requested when tries > 1 ->
+        Transport.close tr;
+        attempt (tries - 1)
+    | Error Retry_requested ->
+        Transport.close tr;
+        Error (Auth_failed "too many authentication retries")
+    | Error e ->
+        Transport.close tr;
+        Error e
+    | exception Failure msg ->
+        Transport.close tr;
+        Error (Connection_failed msg)
+  in
+  attempt max_attempts
 
 let close t = Transport.close t.tr
 
