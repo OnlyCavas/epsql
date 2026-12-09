@@ -2,7 +2,8 @@ export OCAMLRUNPARAM=b
 
 # environemnt variable, hardcoded within epsql
 export CA_CERT=./docker/certs/server.crt
-# tls (required) or plain (tls prefered) or off (tls off)
+# scram: tls (tls required) or plain (tls prefered) or off (tls off)
+# oauth: (oauth)
 export HBA=plain
 
 .DEFAULT_GOAL := run

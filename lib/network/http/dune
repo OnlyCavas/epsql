@@ -1,0 +1,4 @@
+(library
+ (name epsql_http)
+ (public_name epsql.network.http)
+ (libraries epsql.network cohttp-eio http uri tls-eio domain-name eio))

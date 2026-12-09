@@ -3,8 +3,8 @@ module Client = Epsql_client.Client
 module Config = Epsql_client.Config
 module Dsl = Epsql_dsl
 module Sql = Epsql_dsl.Sql
-module SqlDilect = Sql.MAKE (Sql.Postgres)
-module Transport = Epsql_wire.Transport
+module SqlDialect = Sql.MAKE (Sql.Postgres)
+module Conn = Epsql_wire.Conn
 
 module KeyDec = struct
   type t =
@@ -253,81 +253,89 @@ let read_statement history =
   in
   loop ()
 
-type session = {
+type shell = {
   history : History.t;
   debug : bool;
   config : Config.t;
   prev : Config.t option;
 }
 
-type state = { session : session; connection : Client.t }
-type status = Exit | Switch of session
+type state = { shell : shell; connection : Client.t }
+type status = Exit | Switch of shell | Reconnect of shell
 
-let execute (stmt : Sql.stmt) { connection; session = { debug } } =
-  if debug then stmt.sql |> print_endline;
+let execute (stmt : Sql.stmt) { connection; shell = { debug; _ } } =
+  if debug then print_endline stmt.sql;
   Client.send stmt connection
 
-let rec run ({ session; connection } as state) =
-  match read_statement session.history with
+let rec run ({ shell; connection } as state) =
+  match read_statement shell.history with
   | exception End_of_file ->
-      Client.close connection;
       print_newline ();
       Exit
   | input -> (
-      let session =
-        { session with history = History.add session.history input }
-      in
-      let state = { state with session } in
+      let shell = { shell with history = History.add shell.history input } in
+      let state = { state with shell } in
       match Dsl.Special.classify input with
-      | Special Quit ->
-          Client.close connection;
-          Exit
+      | Special Quit -> Exit
       | Special Debug ->
-          let session = { session with debug = not session.debug } in
-          Printf.printf "debug %s\n" (if session.debug then "on" else "off");
-          run { state with session }
+          let shell = { shell with debug = not shell.debug } in
+          Printf.printf "debug %s\n" (if shell.debug then "on" else "off");
+          run { state with shell }
       | Special (Use "") ->
           print_endline "usage: @use dbname";
           run state
       | Special (Use database) ->
-          Switch { session with config = { session.config with database } }
+          Switch
+            {
+              shell with
+              config = { shell.config with database };
+              prev = Some shell.config;
+              (* FIX it exits whenever it's the first switch *)
+            }
       | Special Clear ->
           clear_console ();
           run state
       | Special Help ->
-          Dsl.Special.help () |> print_endline;
+          print_endline (Dsl.Special.help ());
           run state
       | Unknown name ->
           Printf.printf "unknown command %c%s (try %ch)\n" Dsl.Special.prefix
             name Dsl.Special.prefix;
           run state
-      | Query q ->
-          if session.debug then Dsl.Parser.print_tokens q;
-          (match Dsl.Parser.parse input with
-          | Ok cmd ->
-              let stmt = SqlDilect.to_stmt cmd in
-              execute stmt state |> Client.read |> Render.render
+      | Query q -> (
+          if shell.debug then Dsl.Parser.print_tokens q;
+          match Dsl.Parser.parse input with
           | Error msg ->
-              msg |> print_endline;
+              print_endline msg;
               Printf.printf "invalid query %s (try %ch)\n" input
-                Dsl.Special.prefix);
-          run state)
+                Dsl.Special.prefix;
+              run state
+          | Ok cmd -> (
+              let stmt = SqlDialect.to_stmt cmd in
+              match execute stmt state |> Client.read |> Render.render with
+              | () -> run state
+              | exception (Conn.Closed_by_server | End_of_file) ->
+                  prerr_endline "connection lost, reconnecting...";
+                  Reconnect shell
+              | exception Conn.Protocol_error msg ->
+                  prerr_endline ("protocol error: " ^ msg);
+                  Reconnect shell)))
 
-let rec session_loop ~connect session =
-  let result =
-    connect session.config (fun connection -> run { connection; session })
-  in
-  match result with
+let rec session_loop (backend : Session.t) shell =
+  match
+    backend.with_connection shell.config (fun connection ->
+        run { connection; shell })
+  with
   | Ok Exit -> Ok ()
-  | Ok (Switch session) -> session_loop ~connect session
+  | Ok (Switch shell | Reconnect shell) -> session_loop backend shell
   | Error err -> (
-      let err = Client.error_to_string err in
-      match session.prev with
-      (*FIX it exits whenever it's the first switch*)
-      | None -> Error err
+      let msg = Client.error_to_string err in
+      match shell.prev with
+      | None -> Error msg
       | Some prev ->
-          session_loop ~connect { session with config = prev; prev = None })
+          prerr_endline msg;
+          session_loop backend { shell with config = prev; prev = None })
 
-let run ~connect cfg =
-  session_loop ~connect
+let run (backend : Session.t) cfg =
+  session_loop backend
     { history = History.empty; debug = false; config = cfg; prev = None }

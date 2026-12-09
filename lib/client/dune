@@ -3,10 +3,12 @@
  (libraries
    epsql_wire
    epsql_dsl
+   epsql_http
    mirage-crypto-rng
    mirage-crypto-rng.unix
    base64
    yojson
+   cohttp-eio
  )
  (private_modules
    md5_auth

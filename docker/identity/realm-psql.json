@@ -1,0 +1,45 @@
+{
+  "realm": "psql",
+  "enabled": true,
+  "clients": [
+    {
+      "clientId": "psql",
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "attributes": {
+        "oauth2.device.authorization.grant.enabled": "true"
+      },
+      "defaultClientScopes": ["postgres"]
+    },
+    {
+      "clientId": "clientsecretvalidator",
+      "publicClient": false,
+      "secret": "hauntingsecretnobodywillfindout",
+      "standardFlowEnabled": false,
+      "serviceAccountsEnabled": true,
+      "defaultClientScopes": ["postgres"]
+    }
+  ],
+  "clientScopes": [
+    {
+      "name": "postgres",
+      "protocol": "openid-connect",
+      "attributes": { "include.in.token.scope": "true" }
+    }
+  ],
+  "users": [
+    {
+      "username": "postgres",
+      "enabled": true,
+      "email": "postgres@example.test",
+      "emailVerified": true,
+      "firstName": "Postgres",
+      "lastName": "User",
+      "requiredActions": [],
+      "credentials": [
+        { "type": "password", "value": "postgres", "temporary": false }
+      ]
+    }
+  ]
+}

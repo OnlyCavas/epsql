@@ -1,0 +1,4 @@
+(library
+ (name epsql_network)
+ (public_name epsql.network)
+ (libraries eio tls-eio x509 ca-certs ptime.clock.os ipaddr domain-name))
