@@ -1,8 +1,10 @@
 open Epsql_ui
+module Client = Epsql_client.Client
+module Config = Epsql_client.Config
 module Dsl = Epsql_dsl
 module Sql = Epsql_dsl.Sql
-module SqlDilect = Sql.MAKE (Sql.Postgres)
-module Psql = Epsql_wire.Transport
+module SqlDialect = Sql.MAKE (Sql.Postgres)
+module Conn = Epsql_wire.Conn
 
 module KeyDec = struct
   type t =
@@ -251,86 +253,89 @@ let read_statement history =
   in
   loop ()
 
-let param_of_value value = Some (value |> Dsl.Ast.show_value)
-
-let execute_sql (stmt : Sql.stmt) c =
-  match stmt.params with
-  | [] -> Psql.send_sql c stmt.sql
-  | params -> Psql.send_stmt c stmt.sql (List.map param_of_value params)
-
-type state = {
+type shell = {
   history : History.t;
   debug : bool;
-  connection : Psql.t;
   config : Config.t;
+  prev : Config.t option;
 }
 
-let execute (stmt : Sql.stmt) { connection; debug } =
-  if debug then stmt.sql |> print_endline;
-  execute_sql stmt connection
+type state = { shell : shell; connection : Client.t }
+type status = Exit | Switch of shell | Reconnect of shell
 
-let switch_database state database =
-  let config = { state.config with Config.database } in
-  match
-    Psql.connect ~host:config.host ~port:config.port ~user:config.user
-      ~database:config.database
-  with
-  | exception Failure msg ->
-      prerr_endline ("could not connect: " ^ msg);
-      state
-  | connection ->
-      Psql.close state.connection;
-      { state with connection; config }
+let execute (stmt : Sql.stmt) { connection; shell = { debug; _ } } =
+  if debug then print_endline stmt.sql;
+  Client.send stmt connection
 
-let rec run state =
-  match read_statement state.history with
+let rec run ({ shell; connection } as state) =
+  match read_statement shell.history with
   | exception End_of_file ->
-      Psql.close state.connection;
-      print_newline ()
+      print_newline ();
+      Exit
   | input -> (
-      let state = { state with history = History.add state.history input } in
+      let shell = { shell with history = History.add shell.history input } in
+      let state = { state with shell } in
       match Dsl.Special.classify input with
-      | Special Quit ->
-          Psql.close state.connection;
-          ()
+      | Special Quit -> Exit
       | Special Debug ->
-          let state = { state with debug = not state.debug } in
-          Printf.printf "debug %s\n" (if state.debug then "on" else "off");
-          run state
+          let shell = { shell with debug = not shell.debug } in
+          Printf.printf "debug %s\n" (if shell.debug then "on" else "off");
+          run { state with shell }
       | Special (Use "") ->
           print_endline "usage: @use dbname";
           run state
-      | Special (Use database) -> run (switch_database state database)
+      | Special (Use database) ->
+          Switch
+            {
+              shell with
+              config = { shell.config with database };
+              prev = Some shell.config;
+              (* FIX it exits whenever it's the first switch *)
+            }
       | Special Clear ->
           clear_console ();
           run state
       | Special Help ->
-          Dsl.Special.help () |> print_endline;
+          print_endline (Dsl.Special.help ());
           run state
       | Unknown name ->
           Printf.printf "unknown command %c%s (try %ch)\n" Dsl.Special.prefix
             name Dsl.Special.prefix;
           run state
-      | Query q ->
-          if state.debug then Dsl.Parser.print_tokens q;
-          (match Dsl.Parser.parse input with
-          | Ok cmd ->
-              let stmt = SqlDilect.to_stmt cmd in
-              execute stmt state;
-              state.connection |> Psql.read_response |> Render.render
+      | Query q -> (
+          if shell.debug then Dsl.Parser.print_tokens q;
+          match Dsl.Parser.parse input with
           | Error msg ->
-              msg |> print_endline;
+              print_endline msg;
               Printf.printf "invalid query %s (try %ch)\n" input
-                Dsl.Special.prefix);
-          run state)
+                Dsl.Special.prefix;
+              run state
+          | Ok cmd -> (
+              let stmt = SqlDialect.to_stmt cmd in
+              match execute stmt state |> Client.read |> Render.render with
+              | () -> run state
+              | exception (Conn.Closed_by_server | End_of_file) ->
+                  prerr_endline "connection lost, reconnecting...";
+                  Reconnect shell
+              | exception Conn.Protocol_error msg ->
+                  prerr_endline ("protocol error: " ^ msg);
+                  Reconnect shell)))
 
-let run cfg =
-  run
-    {
-      history = History.empty;
-      debug = false;
-      config = cfg;
-      connection =
-        Psql.connect ~host:cfg.Config.host ~port:cfg.port ~user:cfg.user
-          ~database:cfg.database;
-    }
+let rec session_loop (backend : Session.t) shell =
+  match
+    backend.with_connection shell.config (fun connection ->
+        run { connection; shell })
+  with
+  | Ok Exit -> Ok ()
+  | Ok (Switch shell | Reconnect shell) -> session_loop backend shell
+  | Error err -> (
+      let msg = Client.error_to_string err in
+      match shell.prev with
+      | None -> Error msg
+      | Some prev ->
+          prerr_endline msg;
+          session_loop backend { shell with config = prev; prev = None })
+
+let run (backend : Session.t) cfg =
+  session_loop backend
+    { history = History.empty; debug = false; config = cfg; prev = None }

@@ -1,12 +1,8 @@
-type t = {
-  host : string;
-  port : int;
-  password : string;
-  user : string;
-  database : string;
-}
+module Config = Epsql_client.Config
 
 type block = { patterns : string list; opts : (string * string) list }
+
+let ( let* ) = Result.bind
 
 let show_block b =
   let list f xs = "[" ^ String.concat "; " (List.map f xs) ^ "]" in
@@ -14,11 +10,11 @@ let show_block b =
     (list (Printf.sprintf "%S") b.patterns)
     (list (fun (k, v) -> Printf.sprintf "(%S, %S)" k v) b.opts)
 
-let show_t t =
+let show_t (t : Config.t) =
   Printf.sprintf
     "{ host = %S; port = %d; user = %S; database = %S; password = %s }" t.host
     t.port t.user t.database
-    (if t.password = "" then "<none>" else "<hidden>")
+    (if t.password = None then "<none>" else "<hidden>")
 
 let parse text =
   let finish cur blocks =
@@ -71,14 +67,85 @@ let lookup needle (blocks : block list) =
          else acc)
        []
 
-let resolve (opts : (string * string) list) =
+let validate_oauth (oauth : Config.oauth) =
+  if oauth.issuer = "" then Error "OAuthIssuer is required"
+  else if oauth.client_id = "" then Error "OAuthClientId is required"
+  else
+    match oauth.grant_type with
+    | Password ->
+        if oauth.username = "" then
+          Error "OAuthUsername is required for password grant"
+        else if oauth.password = "" then
+          Error "OAuthPassword is required for password grant"
+        else Ok oauth
+    | Client_credentials -> (
+        match oauth.client_secret with
+        | None | Some "" ->
+            Error "OAuthClientSecret is required for client_credentials grant"
+        | Some _ -> Ok oauth)
+
+let resolve (opts : (string * string) list) : (Config.t, string) result =
+  let d = Config.default in
   let get key fallback =
     Option.value (List.assoc_opt key opts) ~default:fallback
   in
-  {
-    host = get "hostname" "localhost";
-    port = int_of_string (get "port" "5432");
-    password = get "password" "";
-    user = get "user" "postgres";
-    database = get "database" "postgres";
-  }
+  let parse key of_string default =
+    match List.assoc_opt key opts with
+    | None -> Ok default
+    | Some s -> of_string s
+  in
+  let* port =
+    match int_of_string_opt (get "port" (string_of_int d.port)) with
+    | Some p -> Ok p
+    | None -> Error "invalid Port"
+  in
+  let* sslmode = parse "sslmode" Config.sslmode_of_string d.sslmode in
+  let* channel_binding =
+    parse "channelbinding" Config.channel_binding_of_string d.channel_binding
+  in
+  let* oauth =
+    let has_oauth =
+      List.exists (fun (key, _) -> String.starts_with ~prefix:"oauth" key) opts
+    in
+    if not has_oauth then begin
+      Ok None
+    end
+    else
+      let* grant_type =
+        parse "oauthgranttype" Config.grant_type_of_string Config.Password
+      in
+      let* oauth =
+        validate_oauth
+          {
+            Config.issuer = get "oauthissuer" "";
+            grant_type;
+            client_id = get "oauthclientid" "";
+            client_secret = List.assoc_opt "oauthclientsecret" opts;
+            username = get "oauthusername" "";
+            password = get "oauthpassword" "";
+          }
+      in
+      Ok (Some oauth)
+  in
+  Ok
+    {
+      Config.host = get "hostname" d.host;
+      port;
+      user = get "user" d.user;
+      database = get "database" d.database;
+      password = List.assoc_opt "password" opts;
+      ca_file = List.assoc_opt "sslrootcert" opts;
+      sslmode;
+      channel_binding;
+      oauth;
+    }
+
+let config_for name blocks = resolve (lookup name blocks)
+
+let load ~path name =
+  match In_channel.with_open_text path In_channel.input_all with
+  | exception Sys_error m -> Error m
+  | text -> (
+      match parse text with
+      | exception Failure m -> Error m
+      | blocks -> config_for name blocks)

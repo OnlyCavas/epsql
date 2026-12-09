@@ -7,6 +7,12 @@ type error = {
   position : int option;
 }
 
+let string_of_error { message } = Printf.sprintf "%s" message
+
+type sasl_message =
+  | Initial of { mechanism : string; payload : string }
+  | Message of string (*payload*)
+
 type front_message =
   | Startup of { user : string; database : string }
   | Query of string
@@ -16,9 +22,28 @@ type front_message =
   | Execute of { portal : string; max_col : int }
   | Sync
   | Terminate
+  (* authentication *)
+  | Password of string
+  | SASL of sasl_message
+
+type backend_auth =
+  | AuthOk
+  | AuthClearPassword
+  | AuthMD5Password of string
+  | AuthSASL of string list (*list of mechanism*)
+  | AuthSASLContinue of string (*sasl data*)
+  | AuthSASLFinal of string (*sasl mech additional data*)
+
+let string_of_backend_auth : backend_auth -> string = function
+  | AuthOk -> "ok"
+  | AuthClearPassword -> "cleartext password"
+  | AuthMD5Password _ -> "MD5 password"
+  | AuthSASL mechs -> "SASL (" ^ String.concat ", " mechs ^ ")"
+  | AuthSASLContinue _ -> "SASL continue"
+  | AuthSASLFinal _ -> "SASL final"
 
 type backend_message =
-  | Authentication of int
+  | Authentication of backend_auth
   | ParameterStatus of string * string
   | BackendKeyData of int * int
   | ReadyForQuery of char
@@ -124,11 +149,36 @@ let encode : front_message -> string = function
       message 'E' (put_cstr portal ^ make_int32 max_col)
   | Sync -> message 'S' ""
   | Terminate -> message 'X' ""
+  | Password pw -> put_cstr pw |> message 'p'
+  | SASL extension -> (
+      match extension with
+      | Message payload -> message 'p' payload
+      | Initial { mechanism; payload } ->
+          message 'p'
+            (put_cstr mechanism ^ make_int32 (String.length payload) ^ payload))
+
+let decode_auth payload = function
+  | 0 -> AuthOk
+  | 3 -> AuthClearPassword
+  | 5 -> AuthMD5Password (Bytes.to_string payload)
+  | 10 ->
+      let rec loop pos acc =
+        let ptr, next = get_cstr payload pos in
+        if ptr = "" then acc |> List.rev else loop next (ptr :: acc)
+      in
+      AuthSASL (loop 0 [])
+  | 11 -> AuthSASLContinue (Bytes.to_string payload)
+  | 12 -> AuthSASLFinal (Bytes.to_string payload)
+  | _ -> failwith "unsupported authentication method"
 
 let decode (typ, payload) =
   let get_int32 payload pos = Int32.to_int (Bytes.get_int32_be payload pos) in
   match typ with
-  | 'R' -> Authentication (get_int32 payload 0)
+  | 'R' ->
+      let len = payload |> Bytes.length in
+      let prone = get_int32 payload 0 in
+      let body = Bytes.sub payload 4 (len - 4) in
+      Authentication (decode_auth body prone)
   | 'S' ->
       let name, next = get_cstr payload 0 in
       ParameterStatus (name, fst @@ get_cstr payload next)

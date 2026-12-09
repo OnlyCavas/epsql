@@ -1,0 +1,22 @@
+services:
+  postgres:
+    build: .
+    ports: ["127.0.0.1:5432:5432"]
+    environment:
+      POSTGRES_PASSWORD: verysecurepassword
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      HBA: ${HBA:-tls}
+    volumes:
+      - ./certs:/certs:ro,z
+      - ./entrypoint.sh:/entrypoint.sh:ro,z
+      - ./hba:/hba:ro,z
+    entrypoint: ["sh", "/entrypoint.sh"]
+  identity:
+    image: quay.io/keycloak/keycloak:26.8.2
+    ports: ["127.0.0.1:8080:8080", "[::1]:8080:8080"]
+    command: start-dev --import-realm
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    volumes:
+      - ./identity/realm-psql.json:/opt/keycloak/data/import/psql-realm.json:ro,z
